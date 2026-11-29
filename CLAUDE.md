@@ -75,6 +75,7 @@ Python 3.11+ required (stdlib `tomllib`). `./shopify.sh` and `./run_tests.sh` ac
 | `shopifylib/pricing.py` | Sale-price vocabulary (`ON_SALE` / `REGULAR` / `STALE`), Decimal money handling, the shared product/variant reads (`--vids` loads are grouped into product-shaped nodes so the tasks plan both alike) and `productVariantsBulkUpdate` write with read-back check. |
 | `shopifylib/catalog.py` | Product description vocabulary: categories (matched against those the catalogue *uses*, or a taxonomy id), sales channels (publications, named by `catalog.title`), plain-text → `descriptionHtml`. |
 | `tasks/new_item.py` | Create a product: price, category, channels, status, one-option variants, `--stock [VARIANT@]LOC=QTY` (activates; `=0` activated-empty), admin notes. Duplicate titles refused. Publish failure after create exits 1 naming the product. |
+| `tasks/channel_stock.py` | Read-only: % of a channel's active products sold out, judged at the locations it ships from (online-fulfilling by default; `--at` required for POS), not store-wide. Lists sold-out and partly-sold-out products with any stock stranded elsewhere. |
 | `tasks/list_on_sale.py` | Read-only table of marked-down variants: regular and sale price. |
 | `tasks/go_on_sale.py` | Markdown: compare-at <- price, price <- `--price`; `--deep-discount` moves only price. |
 | `tasks/off_sale.py` | Reverse: price <- compare-at, compare-at cleared. All-or-nothing across `--pids` / `--vids`. |

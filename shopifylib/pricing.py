@@ -40,7 +40,7 @@ CANON_FIELDS = """
 """
 
 VARIANT_FIELDS = """
-  nodes { id displayName price compareAtPrice %s }
+  nodes { id title displayName price compareAtPrice %s }
   pageInfo { hasNextPage }
 """ % CANON_FIELDS
 
@@ -63,7 +63,7 @@ VARIANTS_BY_ID_QUERY = """
 query PricedVariants($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on ProductVariant {
-      id displayName price compareAtPrice %s
+      id title displayName price compareAtPrice %s
       product { id title status }
     }
   }

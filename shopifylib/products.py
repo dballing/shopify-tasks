@@ -69,3 +69,32 @@ def choose_product(ctx, wanted: str, hits: list[dict]) -> dict:
     which = "products are titled" if exact else "products match"
     raise TaskError(f"{len(candidates)} {which} {wanted!r}; use --pid:\n"
                     + "\n".join(lines) + more)
+
+
+def pick_variant(product: dict, wanted: str | None) -> dict:
+    """One variant of a product: the only one, or the one ``--variant`` names
+    (its option value, exact or unique substring). Refuses with the ids listed
+    rather than guessing, since every caller is about to write to it."""
+    variants = product["variants"]["nodes"]
+    if not variants:
+        raise TaskError(f"{product['title']!r} has no variants.")
+    if wanted is None:
+        if len(variants) == 1:
+            return variants[0]
+        raise TaskError(f"{product['title']!r} has {len(variants)} variants; "
+                        f"pick one with --variant or --vid:\n" + _variant_list(variants))
+
+    text = wanted.strip().lower()
+    exact = [v for v in variants if v["title"].strip().lower() == text]
+    if len(exact) == 1:
+        return exact[0]
+    partial = exact or [v for v in variants if text in v["title"].lower()]
+    if len(partial) == 1:
+        return partial[0]
+    problem = "matches more than one" if partial else "matches no"
+    raise TaskError(f"--variant {wanted!r} {problem} variant of {product['title']!r}; "
+                    f"use --vid:\n" + _variant_list(partial or variants))
+
+
+def _variant_list(variants: list[dict]) -> str:
+    return "\n".join(f"  {gid.numeric(v['id'])}  {v['title']}" for v in variants)

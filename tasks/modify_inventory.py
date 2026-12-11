@@ -36,7 +36,7 @@ import uuid
 from dataclasses import dataclass
 
 from shopifylib import gid, inventory, locations, output
-from shopifylib.products import choose_product, find_product  # noqa: F401
+from shopifylib.products import choose_product, find_product, pick_variant  # noqa: F401
 from shopifylib.errors import TaskError
 from shopifylib.task import task
 
@@ -207,32 +207,6 @@ def find_variant(ctx, args, location_id: str) -> dict:
 
     variant = pick_variant(product, args.variant)
     return {**variant, "product": {k: product[k] for k in ("id", "title", "status")}}
-
-
-def pick_variant(product: dict, wanted: str | None) -> dict:
-    variants = product["variants"]["nodes"]
-    if not variants:
-        raise TaskError(f"{product['title']!r} has no variants.")
-    if wanted is None:
-        if len(variants) == 1:
-            return variants[0]
-        raise TaskError(f"{product['title']!r} has {len(variants)} variants; "
-                        f"pick one with --variant or --vid:\n" + _variant_list(variants))
-
-    text = wanted.strip().lower()
-    exact = [v for v in variants if v["title"].strip().lower() == text]
-    if len(exact) == 1:
-        return exact[0]
-    partial = exact or [v for v in variants if text in v["title"].lower()]
-    if len(partial) == 1:
-        return partial[0]
-    problem = "matches more than one" if partial else "matches no"
-    raise TaskError(f"--variant {wanted!r} {problem} variant of {product['title']!r}; "
-                    f"use --vid:\n" + _variant_list(partial or variants))
-
-
-def _variant_list(variants: list[dict]) -> str:
-    return "\n".join(f"  {gid.numeric(v['id'])}  {v['title']}" for v in variants)
 
 
 def _warn_if_archived(ctx, product: dict) -> None:

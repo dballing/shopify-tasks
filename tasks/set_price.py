@@ -32,7 +32,8 @@ from decimal import Decimal
 
 from shopifylib import gid, metafields, output, pricing
 from shopifylib.errors import TaskError
-from shopifylib.products import find_product, pick_variant
+from shopifylib.products import (check_item_args, check_vid_matches, find_product,
+                                 pick_variant)
 from shopifylib.task import task
 
 
@@ -69,13 +70,7 @@ def run(ctx, args):
 
     Never shows the consignment price; that is consignment-price bump's job.
     """
-    given = [f for f, v in (("NAME", args.name), ("--pid", args.pid),
-                            ("--vid", args.vid)) if v]
-    if len(given) != 1:
-        ctx.fail("Name the item with exactly one of NAME, --pid or --vid"
-                 + (f" (got {', '.join(given)})." if given else "."))
-    if args.vid and args.variant:
-        ctx.fail("--variant picks a variant of a product; --vid already names one.")
+    check_item_args(args)
     edits = parse_edits(args)          # offline, before any read
 
     product, variant = find(ctx, args)
@@ -172,6 +167,7 @@ def find(ctx, args) -> tuple[dict, dict]:
     """(product, variant), the variant read with its prices and metafields."""
     if args.vid:
         [product] = pricing.load_variants(ctx, [gid.coerce(args.vid, "ProductVariant")])
+        check_vid_matches(ctx, args, product)
         return product, product["variants"]["nodes"][0]
     pid = gid.coerce(args.pid, "Product") if args.pid else find_product(ctx, args.name)["id"]
     [product] = pricing.load_products(ctx, [pid])

@@ -98,3 +98,34 @@ def pick_variant(product: dict, wanted: str | None) -> dict:
 
 def _variant_list(variants: list[dict]) -> str:
     return "\n".join(f"  {gid.numeric(v['id'])}  {v['title']}" for v in variants)
+
+
+# ---------------------------------------------------------------------------
+# Naming one item: NAME / --pid / --vid
+# ---------------------------------------------------------------------------
+
+def check_item_args(args) -> None:
+    """The flag rules for tasks that act on one variant.
+
+    NAME or --pid names a product; --vid names a variant and may come with
+    either, because pick_variant's own refusal tells you to add --vid -- so a
+    name plus --vid is the natural next command, not a mistake. The pair is
+    checked against each other once read (check_vid_matches).
+    """
+    if args.name and args.pid:
+        raise TaskError("Name the product with NAME or --pid, not both.")
+    if not (args.name or args.pid or args.vid):
+        raise TaskError("Name the item: NAME, --pid or --vid.")
+    if args.vid and args.variant:
+        raise TaskError("--variant picks a variant of a product; --vid already names one.")
+
+
+def check_vid_matches(ctx, args, variant_product: dict) -> None:
+    """With NAME or --pid alongside --vid, the variant must be that product's."""
+    if not (args.name or args.pid):
+        return
+    pid = gid.coerce(args.pid, "Product") if args.pid else find_product(ctx, args.name)["id"]
+    if pid != variant_product["id"]:
+        named = repr(args.name) if args.name else f"--pid {args.pid}"
+        raise TaskError(f"--vid {args.vid} is a variant of {variant_product['title']!r}, "
+                        f"not of {named}.")

@@ -36,7 +36,8 @@ import uuid
 from dataclasses import dataclass
 
 from shopifylib import gid, inventory, locations, output
-from shopifylib.products import choose_product, find_product, pick_variant  # noqa: F401
+from shopifylib.products import (check_item_args, check_vid_matches,  # noqa: F401
+                                 choose_product, find_product, pick_variant)
 from shopifylib.errors import TaskError
 from shopifylib.task import task
 
@@ -150,13 +151,7 @@ def run(ctx, args):
     Name the item by title, --pid or --vid; multi-variant products also need
     --variant. Refuses to go below zero.
     """
-    given = [f for f, v in (("NAME", args.name), ("--pid", args.pid),
-                            ("--vid", args.vid)) if v]
-    if len(given) != 1:
-        ctx.fail("Name the item with exactly one of NAME, --pid or --vid"
-                 + (f" (got {', '.join(given)})." if given else "."))
-    if args.vid and args.variant:
-        ctx.fail("--variant picks a variant of a product; --vid already names one.")
+    check_item_args(args)
 
     location = locations.resolve(locations.load(ctx), args.location, "--location")
     if not location.get("isActive", True):
@@ -191,6 +186,7 @@ def find_variant(ctx, args, location_id: str) -> dict:
                                          "locationId": location_id})["productVariant"]
         if not node:
             raise TaskError(f"No such variant: {args.vid} (or that id is not a variant).")
+        check_vid_matches(ctx, args, node["product"])
         _warn_if_archived(ctx, node["product"])
         return node
 
@@ -308,7 +304,7 @@ def preview(ctx, change: Change) -> None:
         "item": change.label[:58],
         "vid": gid.numeric(change.variant_id),
         "change": f"{change.delta:+d}",
-        change.location["name"][:24]: f"{before} -> {change.after}",
+        change.location["name"]: f"{before} -> {change.after}",
     }]))
     if change.needs_activation:
         print(f"\n(not yet stocked at {change.location['name']}; it will be "

@@ -229,11 +229,36 @@ def test_unknown_variant_is_refused():
 # Argument checks (no product reads happen)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("a", [args(location="Home", add=1),
-                               args("Bead", pid="1", add=1)])
-def test_exactly_one_way_of_naming_the_item(make_client, a):
-    with pytest.raises(TaskError, match="exactly one of NAME, --pid or --vid"):
+@pytest.mark.parametrize("a,fragment", [
+    (args(location="Home", add=1), "Name the item: NAME, --pid or --vid"),
+    (args("Bead", pid="1", add=1), "NAME or --pid, not both"),
+])
+def test_naming_the_item(make_client, a, fragment):
+    with pytest.raises(TaskError, match=fragment):
         mod.run(make_ctx(make_client([])), a)
+
+
+def vid_read(n=7, product_id="gid://shopify/Product/1"):
+    return gql({"productVariant": {**variant(n, "Red", available=4),
+                                   "product": {**hit(1, "Bead"), "id": product_id}}})
+
+
+def test_name_plus_vid_is_accepted_when_they_agree(make_client):
+    """The variant refusal says to add --vid, so NAME + --vid must work."""
+    client, _ = run(make_client, args("Bead", vid="7", add=1), [
+        vid_read(), gql({"products": {"nodes": [hit(1, "Bead")]}}), adjusted()])
+    assert adjust_vars(client)["input"]["changes"][0]["inventoryItemId"].endswith("/7")
+
+
+def test_name_plus_vid_of_another_product_is_refused(make_client):
+    with pytest.raises(TaskError, match="--vid 7 is a variant of 'Bead', not of 'Other'"):
+        run(make_client, args("Other", vid="7", add=1), [
+            vid_read(), gql({"products": {"nodes": [hit(2, "Other")]}})])
+
+
+def test_pid_plus_vid_of_another_product_is_refused(make_client):
+    with pytest.raises(TaskError, match="not of --pid 2"):
+        run(make_client, args(pid="2", vid="7", add=1), [vid_read()])
 
 
 def test_vid_and_variant_together_are_refused(make_client):

@@ -189,11 +189,11 @@ def test_variant_by_option_value(make_client):
 
 
 @pytest.mark.parametrize("a,fragment", [
-    (args("Bead", pid="1", vid="2", retail="1"), "exactly one of"),
+    (args("Bead", pid="1", vid="2", retail="1"), "NAME or --pid, not both"),
     (args(vid="2", variant="x", retail="1"), "--vid already names one"),
 ])
 def test_argument_checks(make_client, a, fragment):
-    a.pid = "1" if "exactly" in fragment else None
+    a.pid = "1" if "not both" in fragment else None
     with pytest.raises(TaskError, match=fragment):
         sp.run(make_ctx(make_client([])), a)
 
@@ -204,3 +204,17 @@ def test_dry_run_writes_nothing(make_client, capsys):
     assert ctx.writes_performed == 0 and ctx.writes_skipped == 2   # metafields + price
     out = capsys.readouterr().out
     assert "retail_price" in out and "22.00" in out
+
+
+def test_name_plus_vid_is_accepted_when_they_agree(make_client):
+    node = product_node(priced(2, price="76.00", retail="76.00"))
+    variant_read = gql({"nodes": [{**node["variants"]["nodes"][0],
+                                   "product": {k: node[k] for k in ("id", "title", "status")}}]})
+    client = make_client([
+        variant_read,
+        gql({"products": {"nodes": [{"id": node["id"], "title": "Bead", "status": "ACTIVE"}]}}),
+        CURRENCY, SET_OK,
+        updated({"id": variant(2)["id"], "price": "78.00", "compareAtPrice": None}),
+    ], writes_enabled=True)
+    sp.run(make_ctx(client), args("Bead", vid="2", retail="78"))
+    assert sent(client, "metafieldsSet")[0]["metafields"][0]["ownerId"] == variant(2)["id"]

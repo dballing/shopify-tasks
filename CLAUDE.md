@@ -80,6 +80,7 @@ Python 3.11+ required (stdlib `tomllib`). `./shopify.sh` and `./run_tests.sh` ac
 | `tasks/go_on_sale.py` | Markdown: compare-at <- price, price <- `--price`; `--deep-discount` moves only price. |
 | `tasks/off_sale.py` | Reverse: price <- compare-at, compare-at cleared. All-or-nothing across `--pids` / `--vids`. |
 | `tasks/move_inventory.py` | Move stock between locations: paired deltas, compare-and-swap, activation. |
+| `tasks/modify_inventory.py` | Add/subtract `available` for one variant at one location, named by title (exact, or a single search hit), `--pid` or `--vid`; multi-variant products need `--variant`. Compare-and-swap; refuses below zero; `--add` activates where not stocked. Shares its mutations with `move-inventory` via `shopifylib.inventory`. |
 | `tasks/list_inventory.py` | Read-only stock table across locations; same shape as `seed-dev`. |
 | `tasks/seed_dev.py` | Populate a development store (synthetic or cloned). Guarded to dev stores only. |
 | `tasks/shop_info.py` | The shipped read-only task; also the worked example and connectivity smoke test. |

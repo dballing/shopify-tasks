@@ -52,9 +52,10 @@ STATE = inventory.AVAILABLE
 # back as a userError.
 DEFAULT_REASON = "movement_created"
 
-# Shopify's code for a lost compare-and-swap: the quantity we read during the
-# scan no longer matches what is stored, i.e. something changed underneath us.
-STALE_CODE = "CHANGE_FROM_QUANTITY_STALE"
+# Shared with modify-inventory; see shopifylib.inventory.
+STALE_CODE = inventory.STALE_CODE
+ACTIVATE_MUTATION = inventory.ACTIVATE_MUTATION
+ADJUST_MUTATION = inventory.ADJUST_MUTATION
 
 # Item pairs per adjustment call. Each pair is two changes, so 50 is 100 changes
 # -- comfortably inside query cost limits while keeping a few hundred items to a
@@ -121,35 +122,6 @@ query ScanProducts($ids: [ID!]!, $fromId: ID!, $toId: ID!, $variants: Int!) {
   }
 }
 """
-
-# inventoryActivate needs @idempotent too, even though Shopify's changelog for
-# the 2026-04 change lists only the adjust/move/set/transfer mutations. That
-# list is incomplete: without a key this fails at runtime with "The @idempotent
-# directive is required for this mutation but was not provided". Assume any
-# inventory mutation needs one rather than trusting the list.
-ACTIVATE_MUTATION = """
-mutation Activate($inventoryItemId: ID!, $locationId: ID!, $key: String!) {
-  inventoryActivate(inventoryItemId: $inventoryItemId, locationId: $locationId)
-    @idempotent(key: $key) {
-    inventoryLevel { id }
-    userErrors { field message }
-  }
-}
-"""
-
-# @idempotent became mandatory at runtime for inventory mutations in API version
-# 2026-04 -- the schema does not mark it required, so omitting it fails only when
-# called. The key also does real work: the client retries 5xx and connection
-# failures, and without it a retried adjustment could double-apply.
-ADJUST_MUTATION = """
-mutation Move($input: InventoryAdjustQuantitiesInput!, $key: String!) {
-  inventoryAdjustQuantities(input: $input) @idempotent(key: $key) {
-    inventoryAdjustmentGroup { id createdAt reason }
-    userErrors { field message code }
-  }
-}
-"""
-
 
 @dataclass
 class Move:

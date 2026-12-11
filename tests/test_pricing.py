@@ -36,6 +36,17 @@ def products_response(*nodes):
     return gql({"nodes": list(nodes)})
 
 
+def canon_written(*, deleted=False):
+    """The reads and writes record_canon makes after a committed price change:
+    the shop currency, one metafieldsSet, and a delete when a sale ended."""
+    responses = [gql({"shop": {"currencyCode": "USD"}}),
+                 gql({"metafieldsSet": {"metafields": [], "userErrors": []}})]
+    if deleted:
+        responses.append(gql({"metafieldsDelete": {"deletedMetafields": [],
+                                                   "userErrors": []}}))
+    return responses
+
+
 def updated(*variants):
     """A productVariantsBulkUpdate response echoing the stored variants."""
     return gql({"productVariantsBulkUpdate": {
@@ -186,3 +197,122 @@ def test_apply_sends_nothing_on_a_dry_run(make_client):
     pricing.apply(make_ctx(client, dry_run=True), product_node(),
                   [{"id": variant()["id"], "price": "12.00"}], describe="x")
     assert client.session.requests == []
+
+
+# ---------------------------------------------------------------------------
+# Canonical prices
+# ---------------------------------------------------------------------------
+
+def money(amount):
+    return {"value": f'{{"amount": "{amount}", "currency_code": "USD"}}'}
+
+
+def with_canon(v, *, retail=None, sale=None, consignment=None):
+    """A variant carrying the CANON_FIELDS aliases, as the API returns them."""
+    return {**v, "retailPrice": money(retail) if retail else None,
+            "salePrice": money(sale) if sale else None,
+            "consignmentPrice": money(consignment) if consignment else None}
+
+
+def test_canon_reads_all_three_and_treats_missing_as_none():
+    c = pricing.canon(with_canon(variant(), retail="20.00", consignment="28.00"))
+    assert c == pricing.Canon(D("20.00"), None, D("28.00"))
+    assert pricing.canon(variant()) == pricing.Canon(None, None, None)
+
+
+def test_live_from_canon():
+    """The table: sale over retail while marked down, retail alone otherwise."""
+    assert pricing.live_from_canon(pricing.Canon(D("20"), D("15"), None)) == (D("15"), D("20"))
+    assert pricing.live_from_canon(pricing.Canon(D("20"), None, D("28"))) == (D("20"), None)
+
+
+@pytest.mark.parametrize("price,compare_at,expected", [
+    (D("15"), D("20"), (D("20"), D("15"))),     # on sale
+    (D("20"), None, (D("20"), None)),           # regular
+    (D("20"), D("18"), (D("20"), None)),        # stale compare-at: not a sale
+    (D("20"), D("0"), (D("20"), None)),
+])
+def test_canon_from_live(price, compare_at, expected):
+    assert pricing.canon_from_live(price, compare_at) == expected
+
+
+def test_canon_from_live_inverts_live_from_canon():
+    for c in (pricing.Canon(D("20"), D("15"), None), pricing.Canon(D("20"), None, None)):
+        retail, sale = pricing.canon_from_live(*pricing.live_from_canon(c))
+        assert (retail, sale) == (c.retail, c.sale)
+
+
+def test_no_drift_when_live_matches():
+    assert pricing.drift(with_canon(variant(price="20.00"), retail="20.00")) is None
+    assert pricing.drift(with_canon(variant(price="15.00", compare_at="20.00"),
+                                    retail="20.00", sale="15.00")) is None
+
+
+def test_zero_compare_at_is_no_compare_at():
+    assert pricing.drift(with_canon(variant(price="20.00", compare_at="0.00"),
+                                    retail="20.00")) is None
+
+
+@pytest.mark.parametrize("v,canon_kw,fragment", [
+    (variant(price="18.00"), {"retail": "20.00"}, "shows 18.00, metafields say 20.00"),
+    (variant(price="28.00"), {"retail": "20.00", "consignment": "28.00"},
+     "shows 28.00"),                                         # a bump never restored
+    (variant(price="15.00", compare_at="20.00"), {"retail": "20.00"},
+     "shows 15.00 (compare-at 20.00), metafields say 20.00"),  # sale not recorded
+    (variant(price="20.00"), {}, pricing.NO_RETAIL),
+])
+def test_drift_is_described(v, canon_kw, fragment):
+    assert fragment in pricing.drift(with_canon(v, **canon_kw))
+
+
+def test_written_by_keeps_an_omitted_compare_at():
+    """--deep-discount omits compareAtPrice; the variant keeps its own."""
+    node = product_node(variant(price="15.00", compare_at="20.00"))
+    [(v, price, compare)] = pricing.written_by(node, [{"id": variant()["id"],
+                                                       "price": "12.00"}])
+    assert (price, compare) == (D("12.00"), D("20.00"))
+    [(_, _, cleared)] = pricing.written_by(node, [{"id": variant()["id"],
+                                                   "price": "20.00",
+                                                   "compareAtPrice": None}])
+    assert cleared is None
+
+
+def test_record_canon_writes_retail_and_sale(make_client):
+    client = make_client(canon_written(), writes_enabled=True)
+    pricing.record_canon(make_ctx(client), [(variant(), D("15.00"), D("20.00"))])
+    entries = client.session.variables[1]["metafields"]
+    assert {e["key"]: e["value"] for e in entries} == {
+        "retail_price": '{"amount": "20.00", "currency_code": "USD"}',
+        "sale_price": '{"amount": "15.00", "currency_code": "USD"}'}
+    assert all(e["type"] == "money" and e["ownerId"] == variant()["id"] for e in entries)
+
+
+def test_record_canon_clears_a_recorded_sale_that_ended(make_client):
+    client = make_client(canon_written(deleted=True), writes_enabled=True)
+    v = with_canon(variant(), retail="20.00", sale="15.00")
+    pricing.record_canon(make_ctx(client), [(v, D("20.00"), None)])
+    assert [e["key"] for e in client.session.variables[1]["metafields"]] == ["retail_price"]
+    assert client.session.variables[2]["metafields"] == [
+        {"ownerId": variant()["id"], "namespace": "custom", "key": "sale_price"}]
+
+
+def test_record_canon_deletes_nothing_that_was_never_set(make_client):
+    client = make_client(canon_written(), writes_enabled=True)
+    pricing.record_canon(make_ctx(client), [(variant(), D("20.00"), None)])
+    assert len(client.session.requests) == 2
+
+
+def test_record_canon_in_a_dry_run_reads_and_writes_nothing(make_client):
+    client = make_client([])
+    ctx = make_ctx(client, dry_run=True)
+    pricing.record_canon(ctx, [(variant(), D("15.00"), D("20.00"))])
+    assert client.session.requests == [] and ctx.writes_skipped == 1
+
+
+def test_group_by_product_keeps_order_and_parents():
+    nodes = [{"id": "v1", "product": {"id": "p1", "title": "A", "status": "ACTIVE"}},
+             {"id": "v2", "product": {"id": "p2", "title": "B", "status": "ACTIVE"}},
+             {"id": "v3", "product": {"id": "p1", "title": "A", "status": "ACTIVE"}}]
+    grouped = pricing.group_by_product(nodes)
+    assert [(p["id"], [v["id"] for v in p["variants"]["nodes"]]) for p in grouped] == [
+        ("p1", ["v1", "v3"]), ("p2", ["v2"])]

@@ -54,7 +54,7 @@ def make_ctx(client, *, dry_run=False, json_output=False) -> TaskContext:
 def args(**kw):
     base = dict(name="Opal Wings", description=None, price="20", category="earrings",
                 channels=None, draft=False, option=None, variant=None, stock=None,
-                notes=None, allow_duplicate=False)
+                notes=None, allow_duplicate=False, consignment_price=None)
     base.update(kw)
     return type("A", (), base)()
 
@@ -77,7 +77,7 @@ def reads(*, locations=(HOME, FAIR, MARKET_A), categories=(NECKLACES, EARRINGS, 
         gql({"products": {"nodes": nodes,
                           "pageInfo": {"hasNextPage": False, "endCursor": None}}}),
         gql({"publications": {"nodes": list(publications)}}),
-        gql({"shop": {"name": shop_name}}),
+        gql({"shop": {"name": shop_name, "currencyCode": "USD"}}),
     ]
 
 
@@ -468,3 +468,34 @@ def test_declares_publication_scopes():
     from shopifylib.task import REGISTRY
     scopes = REGISTRY["new-item"].scopes
     assert "read_publications" in scopes and "write_publications" in scopes
+
+
+def test_new_variants_get_their_retail_price(make_client):
+    """Without it, the first consignment restore would have nothing to restore to."""
+    client = make_client([same_title(), *reads(),
+                          created(variants=(("Gold", "18.00"), ("Silver", "16.00"))),
+                          published()], writes_enabled=True)
+    ni.run(make_ctx(client), args(price="16", option="Metal", variant=["Gold=18", "Silver"],
+                                  consignment_price="25"))
+    gold, silver = sent(client, "productSet")[0]["input"]["variants"]
+    assert gold["metafields"] == [
+        {"namespace": "custom", "type": "money", "key": "retail_price",
+         "value": '{"amount": "18.00", "currency_code": "USD"}'},
+        {"namespace": "custom", "type": "money", "key": "consignment_price",
+         "value": '{"amount": "25.00", "currency_code": "USD"}'}]
+    assert silver["metafields"][0]["value"] == '{"amount": "16.00", "currency_code": "USD"}'
+
+
+def test_consignment_price_is_optional(make_client):
+    client = make_client([same_title(), *reads(), created(), published()],
+                         writes_enabled=True)
+    ni.run(make_ctx(client), args())
+    [variant] = sent(client, "productSet")[0]["input"]["variants"]
+    assert [m["key"] for m in variant["metafields"]] == ["retail_price"]
+
+
+def test_bad_consignment_price_is_refused_before_any_read(make_client):
+    client = make_client([])
+    with pytest.raises(TaskError, match="--consignment-price"):
+        ni.run(make_ctx(client), args(consignment_price="12.345"))
+    assert client.session.requests == []

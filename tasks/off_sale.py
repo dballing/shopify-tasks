@@ -57,11 +57,17 @@ def run(ctx, args):
     pricing.refuse(problems, heading="Not on sale, so nothing was changed:")
 
     pricing.preview(ctx, [row for _, _, rows in planned for row in rows])
+    pricing.warn_on_drift(ctx, products)
     for product, changes, rows in planned:
         pricing.apply(ctx, product, changes,
                       describe=f"take {product['title']!r} off sale: "
                                + ", ".join(f"{r['sale now']} -> {r['price after']}"
                                            for r in rows))
+
+    # After every price write, so the metafields describe what is now live and
+    # a consignment restore can't undo this run.
+    pricing.record_canon(ctx, [w for product, changes, _ in planned
+                               for w in pricing.written_by(product, changes)])
 
     if ctx.json_output:
         output.emit_json({"dry_run": ctx.dry_run, "products": [

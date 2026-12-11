@@ -10,14 +10,9 @@ The everyday counterpart to move-inventory: a found box, a breakage, a miscount.
 Exactly one item is changed per run. It is named by product title, product id
 or variant id, and resolves to a single variant before anything is written.
 
-**Naming.** An exact title (case-insensitive) wins. Failing that, titles
-containing every word given are candidates: a single one is accepted and its
-full title logged, several are refused with their ids listed. Two searches,
-because Shopify's quoted ``title:"..."`` only matches whole titles ("Amber
-Spacer" does not find "Amber Spacer 15", verified on dev), while per-word
-prefix terms find partial names but rank the exact one nowhere in particular.
-Archived products are searched too, with a warning, because naming one is
-deliberate.
+**Naming.** By title, exact or words that pick out a single product (see
+``shopifylib.products``). Archived products are searched too, with a warning,
+because naming one is deliberate.
 
 **Variants.** A product with more than one variant needs ``--variant`` (its
 option value, e.g. ``16"``, matched exactly or by unique substring) or a
@@ -37,11 +32,11 @@ does.
 from __future__ import annotations
 
 import argparse
-import re
 import uuid
 from dataclasses import dataclass
 
 from shopifylib import gid, inventory, locations, output
+from shopifylib.products import choose_product, find_product  # noqa: F401
 from shopifylib.errors import TaskError
 from shopifylib.task import task
 
@@ -52,16 +47,6 @@ DEFAULT_REASON = "correction"
 # Variants read per product. A product beyond this is refused rather than
 # matched against a partial list, where --variant could miss the real one.
 VARIANTS_PER_PRODUCT = 100
-
-# Run twice: a quoted whole-title search, then per-word prefix terms. Shopify's
-# search is fuzzier than either looks, so the real matching happens locally.
-SEARCH_QUERY = """
-query FindProduct($q: String!) {
-  products(first: 50, query: $q) {
-    nodes { id title status }
-  }
-}
-"""
 
 # The level is read through the item's own inventoryLevel(locationId:), not a
 # connection, so a null cleanly means "not activated here". One connection deep.
@@ -222,51 +207,6 @@ def find_variant(ctx, args, location_id: str) -> dict:
 
     variant = pick_variant(product, args.variant)
     return {**variant, "product": {k: product[k] for k in ("id", "title", "status")}}
-
-
-def find_product(ctx, name: str) -> dict:
-    """Resolve a title to one product, or refuse with the candidates listed."""
-    wanted = name.strip()
-    words = re.findall(r"\w+", wanted.lower())
-    if not words:
-        raise TaskError("NAME was empty.")
-
-    escaped = wanted.replace("\\", "\\\\").replace('"', '\\"')
-    hits = ctx.query(SEARCH_QUERY, {"q": f'title:"{escaped}"'})["products"]["nodes"]
-    if not any(_same_title(h, wanted) for h in hits):
-        hits = ctx.query(SEARCH_QUERY, {"q": " ".join(f"title:{w}*" for w in words)}
-                         )["products"]["nodes"]
-    return choose_product(ctx, wanted, hits)
-
-
-def _same_title(hit: dict, wanted: str) -> bool:
-    return hit["title"].strip().lower() == wanted.lower()
-
-
-def choose_product(ctx, wanted: str, hits: list[dict]) -> dict:
-    exact = [h for h in hits if _same_title(h, wanted)]
-    if len(exact) == 1:
-        return exact[0]
-    # Every word must appear in the title: Shopify's prefix search also
-    # matches on stems and other fields, which a person would not call a match.
-    words = re.findall(r"\w+", wanted.lower())
-    candidates = exact or [h for h in hits
-                           if all(w in h["title"].lower() for w in words)]
-    if len(candidates) == 1:
-        # Not an exact match, so say what was actually picked: the preview
-        # shows it too, but a --commit run writes straight after.
-        ctx.log.info("%r matched %r.", wanted, candidates[0]["title"])
-        return candidates[0]
-    if not candidates:
-        raise TaskError(f"No product titled {wanted!r}. Check the spelling, or "
-                        f"use --pid.")
-    lines = [f"  {gid.numeric(h['id'])}  {h['title']}"
-             + (f"  ({h['status'].lower()})" if inventory.status_label(h["status"]) else "")
-             for h in candidates]
-    more = "\n  (search capped at 50; be more specific)" if len(hits) >= 50 and not exact else ""
-    which = "products are titled" if exact else "products match"
-    raise TaskError(f"{len(candidates)} {which} {wanted!r}; use --pid:\n"
-                    + "\n".join(lines) + more)
 
 
 def pick_variant(product: dict, wanted: str | None) -> dict:

@@ -15,9 +15,10 @@ variants and the tasks act on every variant of a named product.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-from . import gid, inventory, output
+from . import gid, inventory, metafields, output
 from .errors import TaskError
 
 # A variant's pricing state. See the module docstring for why STALE exists.
@@ -29,10 +30,19 @@ STALE = "stale compare-at"
 # reprice that silently skipped variant 101 would leave one size at full price.
 VARIANTS_PER_PRODUCT = 100
 
-VARIANT_FIELDS = """
-  nodes { id displayName price compareAtPrice }
-  pageInfo { hasNextPage }
+# The canonical price metafields, read with every variant so any task that
+# changes a price can keep them in step. Plain object fields, not
+# connections, so they add little to a query's cost.
+CANON_FIELDS = """
+  retailPrice: metafield(namespace: "custom", key: "retail_price") { value }
+  salePrice: metafield(namespace: "custom", key: "sale_price") { value }
+  consignmentPrice: metafield(namespace: "custom", key: "consignment_price") { value }
 """
+
+VARIANT_FIELDS = """
+  nodes { id displayName price compareAtPrice %s }
+  pageInfo { hasNextPage }
+""" % CANON_FIELDS
 
 PRODUCTS_BY_ID_QUERY = """
 query PricedProducts($ids: [ID!]!, $variants: Int!) {
@@ -53,12 +63,27 @@ VARIANTS_BY_ID_QUERY = """
 query PricedVariants($ids: [ID!]!) {
   nodes(ids: $ids) {
     ... on ProductVariant {
-      id displayName price compareAtPrice
+      id displayName price compareAtPrice %s
       product { id title status }
     }
   }
 }
-"""
+""" % CANON_FIELDS
+
+# Every variant in the store, flat. Flat because a products -> variants walk
+# multiplies two connection costs; this is one, and a few hundred variants
+# is a handful of pages.
+ALL_VARIANTS_QUERY = """
+query AllVariants($first: Int!, $after: String) {
+  productVariants(first: $first, after: $after) {
+    nodes {
+      id displayName price compareAtPrice %s
+      product { id title status }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+""" % CANON_FIELDS
 
 # No compare-and-swap here, unlike inventory: productVariantsBulkUpdate takes no
 # expected-value argument. Absolute prices make that tolerable -- a retried
@@ -172,7 +197,7 @@ def load_variants(ctx, ids: list[str]) -> list[dict]:
     tasks validate and plan a --vids run with exactly the code a --pids run
     uses. Strict for the same reason load_products is.
     """
-    products: dict[str, dict] = {}
+    nodes: list[dict] = []
     for chunk in (ids[i:i + 50] for i in range(0, len(ids), 50)):
         data = ctx.query(VARIANTS_BY_ID_QUERY, {"ids": chunk})
         for requested, node in zip(chunk, data["nodes"]):
@@ -182,12 +207,31 @@ def load_variants(ctx, ids: list[str]) -> list[dict]:
                 raise TaskError(
                     f"No such variant: {gid.numeric(requested)} "
                     f"(or that id is not a variant -- list-on-sale's vid column).")
-            parent = node["product"]
-            if parent["id"] not in products:
-                _warn_if_archived(ctx, parent)
-                products[parent["id"]] = {**parent, "variants": {
-                    "nodes": [], "pageInfo": {"hasNextPage": False}}}
-            products[parent["id"]]["variants"]["nodes"].append(node)
+            nodes.append(node)
+    products = group_by_product(nodes)
+    for product in products:
+        _warn_if_archived(ctx, product)
+    return products
+
+
+def load_all_variants(ctx) -> list[dict]:
+    """Every variant in the store, archived included, each with its product."""
+    return list(ctx.paginate(ALL_VARIANTS_QUERY, "productVariants", page_size=100))
+
+
+def group_by_product(variant_nodes: list[dict]) -> list[dict]:
+    """Variants carrying ``product`` -> product-shaped nodes holding only them.
+
+    productVariantsBulkUpdate takes one product per call, and the product
+    shape is what every planning function here walks.
+    """
+    products: dict[str, dict] = {}
+    for node in variant_nodes:
+        parent = node["product"]
+        if parent["id"] not in products:
+            products[parent["id"]] = {**parent, "variants": {
+                "nodes": [], "pageInfo": {"hasNextPage": False}}}
+        products[parent["id"]]["variants"]["nodes"].append(node)
     return list(products.values())
 
 
@@ -255,3 +299,160 @@ def preview(ctx, rows: list[dict]) -> None:
         return
     print(output.format_table(rows))
     print()
+
+
+# ---------------------------------------------------------------------------
+# Canonical prices (variant metafields)
+# ---------------------------------------------------------------------------
+#
+# Shopify's price and compare-at are *derived* here, not the record. The
+# record is three money metafields on every variant:
+#
+#   custom.retail_price       the regular price; always set
+#   custom.sale_price         set only while the variant is marked down
+#   custom.consignment_price  the shelf price given to a consignment shop
+#
+# Why the record can't be price/compare-at: Shopify's own processes read and
+# write those fields, and a consignment transaction must briefly replace them
+# with the consignment price. Anything that only lived there for that minute
+# would be lost. House rule: a price edited by hand in the admin gets its
+# metafields edited alongside (they are pinned on the same page). The tasks
+# here keep both in step themselves.
+
+NAMESPACE = "custom"
+RETAIL_KEY = "retail_price"
+SALE_KEY = "sale_price"
+CONSIGNMENT_KEY = "consignment_price"
+OWNER_TYPE = "PRODUCTVARIANT"
+
+# drift()'s answer for a variant that has no record to compare against.
+NO_RETAIL = "no retail_price"
+
+DEFINITIONS = [
+    {"key": RETAIL_KEY, "name": "Retail price", "type": "money",
+     "description": "Regular price. The live price and compare-at are set "
+                    "from this; edit it together with the price."},
+    {"key": SALE_KEY, "name": "Sale price", "type": "money",
+     "description": "Set only while marked down: price = sale, compare-at = "
+                    "retail. Empty means not on sale."},
+    {"key": CONSIGNMENT_KEY, "name": "Consignment price", "type": "money",
+     "description": "Shelf price at the consignment shop, before its 30%."},
+]
+
+
+@dataclass(frozen=True)
+class Canon:
+    retail: Decimal | None
+    sale: Decimal | None
+    consignment: Decimal | None
+
+
+def canon(variant: dict) -> Canon:
+    """The three canonical prices from a variant read with CANON_FIELDS."""
+    def read(alias):
+        return metafields.parse_money_value((variant.get(alias) or {}).get("value"))
+    return Canon(read("retailPrice"), read("salePrice"), read("consignmentPrice"))
+
+
+def live_from_canon(c: Canon) -> tuple[Decimal, Decimal | None]:
+    """(price, compareAtPrice) the metafields say the variant should show.
+
+    Callers check ``c.retail`` first; without it there is nothing to derive.
+    """
+    if c.sale is not None:
+        return c.sale, c.retail
+    return c.retail, None
+
+
+def canon_from_live(price: Decimal, compare_at: Decimal | None) -> tuple[Decimal, Decimal | None]:
+    """(retail, sale) describing a live price/compare-at pair.
+
+    The inverse of live_from_canon, decided by ``state`` so it agrees with
+    list-on-sale: on sale means compare-at is the regular price; a stale
+    compare-at is not a sale, so the price is the regular one.
+    """
+    if state(price, compare_at) == ON_SALE:
+        return compare_at, price
+    return price, None
+
+
+def drift(variant: dict) -> str | None:
+    """Why the live price disagrees with the metafields, or None if it doesn't."""
+    c = canon(variant)
+    if c.retail is None:
+        return NO_RETAIL
+    want_price, want_compare = live_from_canon(c)
+    have_price = parse_money(variant.get("price"))
+    have_compare = parse_money(variant.get("compareAtPrice"))
+    if have_compare == 0:
+        have_compare = None           # a 0.00 compare-at counts as unset
+    if (have_price, have_compare) == (want_price, want_compare):
+        return None
+    return (f"shows {_pair(have_price, have_compare)}, "
+            f"metafields say {_pair(want_price, want_compare)}")
+
+
+def _pair(price: Decimal | None, compare_at: Decimal | None) -> str:
+    text = format_money(price) or "no price"
+    return f"{text} (compare-at {format_money(compare_at)})" if compare_at else text
+
+
+def record_canon(ctx, written: list[tuple[dict, Decimal, Decimal | None]]) -> None:
+    """Make the metafields describe what a pricing task just wrote.
+
+    ``written`` holds (variant as read, new price, new compare-at). Used by
+    go-on-sale and off-sale, which act on the live price and then record the
+    result, so a later consignment restore puts back what they set rather
+    than what was there before. The consignment price is never touched.
+    """
+    if not written:
+        return
+    if ctx.dry_run:
+        ctx.mutate(metafields.SET_MUTATION, None,
+                   describe=f"record retail/sale price metafields for "
+                            f"{len(written)} variant(s)")
+        return
+
+    sets, deletes = [], []
+    currency = metafields.shop_currency(ctx)
+    for variant, price, compare_at in written:
+        retail, sale = canon_from_live(price, compare_at)
+        entry = {"ownerId": variant["id"], "namespace": NAMESPACE, "type": "money"}
+        sets.append({**entry, "key": RETAIL_KEY,
+                     "value": metafields.money_value(retail, currency)})
+        if sale is not None:
+            sets.append({**entry, "key": SALE_KEY,
+                         "value": metafields.money_value(sale, currency)})
+        elif canon(variant).sale is not None:
+            deletes.append({"ownerId": variant["id"], "namespace": NAMESPACE,
+                            "key": SALE_KEY})
+    if sets:
+        metafields.set_values(ctx, sets, describe="record retail/sale price metafields")
+    if deletes:
+        metafields.delete_values(ctx, deletes, describe="clear sale_price metafields")
+
+
+def written_by(product: dict, changes: list[dict]) -> list[tuple[dict, Decimal, Decimal | None]]:
+    """(variant, new price, new compare-at) for each change, for record_canon.
+
+    A change that leaves compareAtPrice out leaves it untouched, so the
+    variant's existing compare-at is what it will show.
+    """
+    by_id = {v["id"]: v for v in product["variants"]["nodes"]}
+    written = []
+    for change in changes:
+        variant = by_id[change["id"]]
+        compare = change["compareAtPrice"] if "compareAtPrice" in change \
+            else variant.get("compareAtPrice")
+        written.append((variant, parse_money(change["price"]), parse_money(compare)))
+    return written
+
+
+def warn_on_drift(ctx, products: list[dict]) -> None:
+    """Name variants whose metafields disagreed with the price before a write."""
+    for product in products:
+        for variant in product["variants"]["nodes"]:
+            why = drift(variant)
+            if why and why != NO_RETAIL:
+                ctx.log.warning("%s: %s; the metafields will be updated to match "
+                                "this change.", label(variant, product), why)

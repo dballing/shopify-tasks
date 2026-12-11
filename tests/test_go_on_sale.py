@@ -6,7 +6,7 @@ import pytest
 
 from shopifylib.errors import TaskError
 from tasks import go_on_sale as gos
-from tests.test_pricing import (make_ctx, product_node, products_response, updated,
+from tests.test_pricing import (canon_written, make_ctx, product_node, products_response, updated,
                                 variant, variant_node, variants_response)
 
 
@@ -23,7 +23,7 @@ def mutations(client) -> list[dict]:
 def run(make_client, node, a, stored=(), *, dry_run=False):
     responses = [products_response(node)]
     if stored:
-        responses.append(updated(*stored))
+        responses += [updated(*stored), *canon_written()]
     client = make_client(responses, writes_enabled=not dry_run)
     gos.run(make_ctx(client, dry_run=dry_run), a)
     return client
@@ -124,6 +124,7 @@ def test_vids_marks_down_only_the_named_variant(make_client):
     client = make_client([
         variants_response(variant_node(2, price="62.00", compare_at=None)),
         updated({"id": variant(2)["id"], "price": "50.00", "compareAtPrice": "62.00"}),
+        *canon_written(),
     ], writes_enabled=True)
     gos.run(make_ctx(client), args("50.00", vids="2"))
     [sent] = mutations(client)
@@ -139,6 +140,7 @@ def test_vids_across_products_is_one_write_per_product(make_client):
                                        compare_at=None)),
         updated({"id": variant(1)["id"], "price": "10.00", "compareAtPrice": "20.00"}),
         updated({"id": variant(2)["id"], "price": "10.00", "compareAtPrice": "30.00"}),
+        *canon_written(),
     ], writes_enabled=True)
     gos.run(make_ctx(client), args("10.00", vids="1,2"))
     assert [m["productId"][-1] for m in mutations(client)] == ["1", "2"]
@@ -151,3 +153,30 @@ def test_vids_one_bad_variant_in_another_product_writes_nothing(make_client):
     with pytest.raises(TaskError, match="Other - V2: already on sale"):
         gos.run(make_ctx(client), args("10.00", vids="1,2"))
     assert mutations(client) == []
+
+
+# ---------------------------------------------------------------------------
+# The canonical price metafields follow the markdown
+# ---------------------------------------------------------------------------
+
+def written_metafields(client) -> dict:
+    [req] = [r for r in client.session.requests
+             if "metafieldsSet" in r["payload"]["query"]]
+    return {e["key"]: e["value"] for e in req["payload"]["variables"]["metafields"]}
+
+
+def test_markdown_records_retail_and_sale(make_client):
+    """Otherwise a consignment restore would quietly end the sale."""
+    client = run(make_client, product_node(variant(price="20.00")), args("15.00"),
+                 [{"id": variant()["id"], "price": "15.00", "compareAtPrice": "20.00"}])
+    assert written_metafields(client) == {
+        "retail_price": '{"amount": "20.00", "currency_code": "USD"}',
+        "sale_price": '{"amount": "15.00", "currency_code": "USD"}'}
+
+
+def test_deep_discount_records_the_new_sale_price(make_client):
+    client = run(make_client, product_node(variant(price="15.00", compare_at="20.00")),
+                 args("12.00", deep=True),
+                 [{"id": variant()["id"], "price": "12.00", "compareAtPrice": "20.00"}])
+    assert written_metafields(client)["sale_price"] == \
+        '{"amount": "12.00", "currency_code": "USD"}'

@@ -66,6 +66,7 @@ def run(ctx, args):
     pricing.refuse(problems, heading="Cannot go on sale, so nothing was changed:")
 
     pricing.preview(ctx, [row for _, _, rows in planned for row in rows])
+    pricing.warn_on_drift(ctx, products)
     before = "sale now" if args.deep_discount else "regular"
     for product, changes, rows in planned:
         action = (f"deepen the discount on {product['title']!r}" if args.deep_discount
@@ -73,6 +74,11 @@ def run(ctx, args):
         pricing.apply(ctx, product, changes,
                       describe=f"{action}: " + ", ".join(
                           f"{r[before]} -> {r['sale after']}" for r in rows))
+
+    # After every price write, so the metafields describe what is now live and
+    # a consignment restore can't undo this run.
+    pricing.record_canon(ctx, [w for product, changes, _ in planned
+                               for w in pricing.written_by(product, changes)])
 
     if ctx.json_output:
         output.emit_json({"dry_run": ctx.dry_run, "products": [

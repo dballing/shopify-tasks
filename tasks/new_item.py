@@ -39,7 +39,8 @@ import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from shopifylib import catalog, gid, inventory, locations as locs, output, pricing
+from shopifylib import (catalog, gid, inventory, locations as locs, metafields,
+                        output, pricing)
 from shopifylib.errors import ShopifyTasksError, TaskError
 from shopifylib.task import task
 
@@ -53,7 +54,8 @@ DEFAULT_CHANNELS = ("Point of Sale", "Shopify GraphiQL App")
 NOTES_METAFIELD = {"namespace": "custom", "key": "admin_notes",
                    "type": "multi_line_text_field"}
 
-SHOP_NAME_QUERY = "query ShopName { shop { name } }"
+# The currency is for the money metafields (retail/consignment price).
+SHOP_NAME_QUERY = "query ShopName { shop { name currencyCode } }"
 
 # Exact-title check. Shopify's search is tokenised, so this narrows the field
 # and the exact comparison happens locally. Archived products are included on
@@ -99,6 +101,7 @@ class Item:
     title: str
     status: str
     vendor: str
+    currency: str
     category: dict
     channels: list[dict]
     option: str | None
@@ -106,6 +109,7 @@ class Item:
     locations: list[dict]            # every location named, in first-mention order
     description: str = ""
     notes: str | None = None
+    consignment: Decimal | None = None
 
     @property
     def units(self) -> int:
@@ -134,6 +138,9 @@ def add_arguments(parser):
     parser.add_argument("--stock", action="append", metavar="[VARIANT@]LOCATION=QTY",
                         help="stock at a location, activating it there (repeatable); "
                              "=0 activates with nothing on hand")
+    parser.add_argument("--consignment-price", metavar="AMOUNT",
+                        help="shelf price at the consignment shop, for every "
+                             "variant (the custom.consignment_price field)")
     parser.add_argument("--notes", metavar="TEXT",
                         help="admin notes (the custom.admin_notes field)")
     parser.add_argument("--allow-duplicate", action="store_true",
@@ -162,6 +169,12 @@ def run(ctx, args):
     stock_specs, stock_problems = parse_stocks(args.stock or [],
                                                has_variants=bool(args.variant))
     problems += stock_problems
+    consignment = None
+    if args.consignment_price:
+        try:
+            consignment = _price(args.consignment_price, "--consignment-price")
+        except TaskError as exc:
+            problems.append(str(exc))
     pricing.refuse(problems, heading="Nothing was created:")
 
     if not args.allow_duplicate:
@@ -172,7 +185,8 @@ def run(ctx, args):
         known_locations=locs.load(ctx),
         categories=catalog.load_categories(ctx),
         channels=catalog.load_channels(ctx),
-        vendor=ctx.query(SHOP_NAME_QUERY)["shop"]["name"],
+        shop=ctx.query(SHOP_NAME_QUERY)["shop"],
+        consignment=consignment,
     )
     pricing.refuse(problems, heading="Nothing was created:")
 
@@ -329,7 +343,7 @@ def refuse_duplicate(ctx, title: str) -> None:
 
 
 def plan(ctx, *, title, args, variants, stock_specs, known_locations, categories,
-         channels, vendor) -> tuple[Item | None, list[str]]:
+         channels, shop, consignment=None) -> tuple[Item | None, list[str]]:
     """Resolve every name to an id, collecting all problems rather than
     stopping at the first, so one run shows everything that needs fixing."""
     problems: list[str] = []
@@ -385,7 +399,9 @@ def plan(ctx, *, title, args, variants, stock_specs, known_locations, categories
     return Item(
         title=title,
         status="DRAFT" if args.draft else "ACTIVE",
-        vendor=vendor,
+        vendor=shop["name"],
+        currency=shop["currencyCode"],
+        consignment=consignment,
         category=category,
         channels=chosen_channels,
         option=args.option.strip() if args.variant else None,
@@ -416,6 +432,9 @@ def product_input(item: Item) -> dict:
                 {"locationId": loc_id, "name": inventory.AVAILABLE, "quantity": qty}
                 for loc_id, qty in variant.stock.items()
             ],
+            # The canonical price record (see shopifylib.pricing): a new item
+            # starts regular, so retail_price is its price and no sale_price.
+            "metafields": price_metafields(item, variant),
         })
 
     payload: dict = {
@@ -432,6 +451,16 @@ def product_input(item: Item) -> dict:
     if item.notes:
         payload["metafields"] = [{**NOTES_METAFIELD, "value": item.notes}]
     return payload
+
+
+def price_metafields(item: Item, variant: Variant) -> list[dict]:
+    base = {"namespace": pricing.NAMESPACE, "type": "money"}
+    fields = [{**base, "key": pricing.RETAIL_KEY,
+               "value": metafields.money_value(variant.price, item.currency)}]
+    if item.consignment is not None:
+        fields.append({**base, "key": pricing.CONSIGNMENT_KEY,
+                       "value": metafields.money_value(item.consignment, item.currency)})
+    return fields
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +487,8 @@ def preview(ctx, item: Item) -> None:
     print(f"  category: {catalog.category_label(item.category)}")
     print(f"  channels: {', '.join(c['name'] for c in item.channels)}")
     print(f"  vendor:   {item.vendor}")
+    if item.consignment is not None:
+        print(f"  consignment price: {pricing.format_money(item.consignment)}")
     if item.notes:
         print(f"  notes:    {item.notes}")
     print()
